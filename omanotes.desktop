@@ -2,7 +2,7 @@
 Type=Application
 Name=OmaNotes
 GenericName=Encrypted Notes & Vault
-Comment=Zero-Trust Encrypted Markdown & Checklist Notes Vault for Omarchy Linux
+Comment=Zero-Knowledge E2EE Markdown & Checklist Notes Vault for Omarchy Linux
 Exec=omanotes-dashboard
 Icon=accessories-text-editor
 Terminal=false

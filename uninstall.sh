@@ -3,6 +3,7 @@ set -euo pipefail
 
 echo "=== OmaNotes User-Space Removal Script ==="
 
+BIN_DIR="${HOME}/.local/bin"
 STATE_DIR="${HOME}/.local/state/omarchy/omanotes"
 MANIFEST_FILE="${STATE_DIR}/install_manifest.json"
 
@@ -17,9 +18,24 @@ else
             continue
         fi
 
+        # Only ever remove expected entries strictly inside ~/.local/bin
+        if [[ "${file_path}" != "${BIN_DIR}/"* ]]; then
+            echo "Warning: Ignoring out-of-scope manifest entry: ${file_path}" >&2
+            continue
+        fi
+        base_name="${file_path#"${BIN_DIR}/"}"
+        if [[ "${base_name}" == *"/"* || "${base_name}" == ".." || "${base_name}" == "." ]]; then
+            echo "Warning: Ignoring unsafe manifest entry: ${file_path}" >&2
+            continue
+        fi
+
         if [[ -e "${file_path}" || -L "${file_path}" ]]; then
             if [[ -L "${file_path}" ]]; then
                 echo "Warning: ${file_path} is a symlink. Skipping deletion to preserve user link." >&2
+                continue
+            fi
+            if [[ ! -f "${file_path}" ]]; then
+                echo "Warning: ${file_path} is not a regular file. Skipping deletion." >&2
                 continue
             fi
             current_hash=$(/usr/bin/sha256sum "${file_path}" 2>/dev/null | /usr/bin/awk '{print $1}' || echo "")

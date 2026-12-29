@@ -12,19 +12,21 @@ Item {
     property int pinnedNotes: 0
     property int archivedNotes: 0
     property bool e2eeEnabled: false
+    property bool isLoading: false
+    property string errorMsg: ""
     property var notes: []
     property var selectedNote: null
     property string filterMode: "active" // "active", "pinned", "archived"
     property string searchQuery: ""
 
     readonly property string enginePath: {
-        var base = Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "");
+        var base = decodeURIComponent(Qt.resolvedUrl(".").toString().replace(/^file:\/\//, ""));
         var parent = base.replace(/\/qml\/?$/, "");
         return parent + "/omanotes-engine";
     }
 
     readonly property string statusPath: {
-        var base = Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "");
+        var base = decodeURIComponent(Qt.resolvedUrl(".").toString().replace(/^file:\/\//, ""));
         var parent = base.replace(/\/qml\/?$/, "");
         return parent + "/omanotes-status";
     }
@@ -45,7 +47,16 @@ Item {
             if (query.length > 0) {
                 var titleMatch = (n.title || "").toLowerCase().indexOf(query) !== -1;
                 var contentMatch = (n.content || "").toLowerCase().indexOf(query) !== -1;
-                if (!titleMatch && !contentMatch) continue;
+                var itemMatch = false;
+                if (n.checklist_items && n.checklist_items.length > 0) {
+                    for (var j = 0; j < n.checklist_items.length; j++) {
+                        if ((n.checklist_items[j].text || "").toLowerCase().indexOf(query) !== -1) {
+                            itemMatch = true;
+                            break;
+                        }
+                    }
+                }
+                if (!titleMatch && !contentMatch && !itemMatch) continue;
             }
 
             list.push(n);
@@ -53,41 +64,54 @@ Item {
         return list;
     }
 
+    function clearTransientState() {
+        root.searchQuery = "";
+        noteSearchInput.text = "";
+        root.errorMsg = "";
+    }
+
     function refresh() {
         if (!statusProc.running) {
+            root.isLoading = true;
             statusProc.running = true;
         }
     }
 
-    function togglePin(id) {
-        actionProc.command = [root.enginePath, "--toggle-pin", id];
+    function runAction(cmd) {
+        if (actionProc.running) return;
+        root.errorMsg = "";
+        actionProc.command = cmd;
         actionProc.running = true;
+    }
+
+    function togglePin(id) {
+        if (!id) return;
+        root.runAction([root.enginePath, "--toggle-pin", id]);
     }
 
     function toggleArchive(id) {
-        actionProc.command = [root.enginePath, "--toggle-archive", id];
-        actionProc.running = true;
+        if (!id) return;
+        root.runAction([root.enginePath, "--toggle-archive", id]);
     }
 
     function deleteNote(id) {
-        actionProc.command = [root.enginePath, "--delete", id];
-        actionProc.running = true;
+        if (!id) return;
+        root.runAction([root.enginePath, "--delete", id]);
         root.selectedNote = null;
     }
 
     function duplicateNote(id) {
-        actionProc.command = [root.enginePath, "--duplicate", id];
-        actionProc.running = true;
+        if (!id) return;
+        root.runAction([root.enginePath, "--duplicate", id]);
     }
 
     function toggleItem(noteId, itemId) {
-        actionProc.command = [root.enginePath, "--toggle-item", noteId, itemId];
-        actionProc.running = true;
+        if (!noteId || !itemId) return;
+        root.runAction([root.enginePath, "--toggle-check", noteId, itemId]);
     }
 
     function addTemplate(type) {
-        actionProc.command = [root.enginePath, "--add-template", type];
-        actionProc.running = true;
+        root.runAction([root.enginePath, "--add-template", type]);
     }
 
     Process {
@@ -96,38 +120,61 @@ Item {
         stdout: StdioCollector {
             waitForEnd: true
             onStreamFinished: {
+                root.isLoading = false;
                 try {
-                    var data = JSON.parse(text || "{}");
+                    var cleanText = String(text || "").slice(0, 1048576);
+                    var data = JSON.parse(cleanText || "{}");
                     root.totalNotes = Number(data.total_notes) || 0;
                     root.pinnedNotes = Number(data.pinned_notes) || 0;
                     root.archivedNotes = Number(data.archived_notes) || 0;
                     root.e2eeEnabled = !!data.e2ee_enabled;
                     root.notes = data.notes || [];
+                    root.errorMsg = data.success === false ? (data.message || "Failed to load notes.") : "";
 
-                    // Reselect current note if updated
+                    // Reselect current note if still present, else select first note
                     if (root.selectedNote) {
+                        var found = false;
                         for (var i = 0; i < root.notes.length; i++) {
                             if (root.notes[i].id === root.selectedNote.id) {
                                 root.selectedNote = root.notes[i];
+                                found = true;
                                 break;
                             }
+                        }
+                        if (!found) {
+                            root.selectedNote = root.notes.length > 0 ? root.notes[0] : null;
                         }
                     } else if (root.notes.length > 0) {
                         root.selectedNote = root.notes[0];
                     }
                 } catch(e) {
-                    console.warn("Failed to parse omanotes status:", e);
+                    root.errorMsg = "Failed to parse notes status. Run build.sh if the engine is not compiled yet.";
                 }
+            }
+        }
+        onExited: (exitCode) => {
+            root.isLoading = false;
+            if (exitCode !== 0 && root.errorMsg === "") {
+                root.errorMsg = "Unable to run omanotes-status (exit " + exitCode + ").";
             }
         }
     }
 
     Process {
         id: actionProc
-        onExited: root.refresh()
+        onExited: (exitCode) => {
+            if (exitCode !== 0) {
+                root.errorMsg = "Action failed (exit " + exitCode + ").";
+            }
+            root.refresh();
+        }
     }
 
     Component.onCompleted: refresh()
+    Component.onDestruction: {
+        if (statusProc.running) statusProc.running = false;
+        if (actionProc.running) actionProc.running = false;
+    }
 
     ColumnLayout {
         anchors.fill: parent
@@ -158,25 +205,29 @@ Item {
                 }
 
                 ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     spacing: 2
                     Text {
+                        Layout.fillWidth: true
                         textFormat: Text.PlainText
                         text: "OMANOTES ENCRYPTED VAULT"
                         font.family: Theme.fontFamily
                         font.pixelSize: 15
                         font.bold: true
                         color: Theme.textMain
+                        elide: Text.ElideRight
                     }
                     Text {
+                        Layout.fillWidth: true
                         textFormat: Text.PlainText
                         text: "Argon2id & AES-256-GCM Secure Markdown & Checklist Notes"
                         font.family: Theme.fontFamily
                         font.pixelSize: 11
                         color: Theme.textMuted
+                        elide: Text.ElideRight
                     }
                 }
-
-                Item { Layout.fillWidth: true }
 
                 // E2EE Pill
                 Rectangle {
@@ -211,7 +262,7 @@ Item {
                     }
                 }
 
-                // Add Template Dropdown / Action
+                // Add Template Action
                 Rectangle {
                     height: 34
                     implicitWidth: addRow.implicitWidth + 20
@@ -244,6 +295,7 @@ Item {
                     MouseArea {
                         id: addArea
                         anchors.fill: parent
+                        hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: root.addTemplate("daily")
                     }
@@ -275,6 +327,32 @@ Item {
                         onClicked: root.refresh()
                     }
                 }
+            }
+        }
+
+        // Error / Loading Banner
+        Rectangle {
+            Layout.fillWidth: true
+            visible: root.errorMsg !== "" || (root.isLoading && root.notes.length === 0)
+            implicitHeight: bannerText.implicitHeight + 14
+            radius: Theme.radiusSm
+            color: Theme.bgCard
+            border.color: root.errorMsg !== "" ? Theme.accentDanger : Theme.border
+            border.width: 1
+
+            Text {
+                id: bannerText
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: 12
+                anchors.rightMargin: 12
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                text: root.errorMsg !== "" ? root.errorMsg : "Loading notes..."
+                font.family: Theme.fontFamily
+                font.pixelSize: 11
+                color: root.errorMsg !== "" ? Theme.accentDanger : Theme.textMuted
             }
         }
 
@@ -370,6 +448,10 @@ Item {
                                 placeholderTextColor: Theme.textDim
                                 maxLength: 256
                                 onTextChanged: root.searchQuery = text
+                                Keys.onEscapePressed: {
+                                    text = "";
+                                    focus = false;
+                                }
                             }
                         }
                     }
@@ -496,7 +578,7 @@ Item {
                             width: 32
                             height: 32
                             radius: Theme.radiusSm
-                            color: Theme.bgCard
+                            color: pinArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
                             border.color: Theme.border
                             border.width: 1
 
@@ -510,7 +592,9 @@ Item {
                             }
 
                             MouseArea {
+                                id: pinArea
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: if (root.selectedNote) root.togglePin(root.selectedNote.id)
                             }
@@ -521,7 +605,7 @@ Item {
                             width: 32
                             height: 32
                             radius: Theme.radiusSm
-                            color: Theme.bgCard
+                            color: archiveArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
                             border.color: Theme.border
                             border.width: 1
 
@@ -535,7 +619,9 @@ Item {
                             }
 
                             MouseArea {
+                                id: archiveArea
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: if (root.selectedNote) root.toggleArchive(root.selectedNote.id)
                             }
@@ -546,7 +632,7 @@ Item {
                             width: 32
                             height: 32
                             radius: Theme.radiusSm
-                            color: Theme.bgCard
+                            color: dupArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
                             border.color: Theme.border
                             border.width: 1
 
@@ -560,7 +646,9 @@ Item {
                             }
 
                             MouseArea {
+                                id: dupArea
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: if (root.selectedNote) root.duplicateNote(root.selectedNote.id)
                             }
@@ -571,7 +659,7 @@ Item {
                             width: 32
                             height: 32
                             radius: Theme.radiusSm
-                            color: Theme.bgCard
+                            color: delArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
                             border.color: Theme.border
                             border.width: 1
 
@@ -585,7 +673,9 @@ Item {
                             }
 
                             MouseArea {
+                                id: delArea
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: if (root.selectedNote) root.deleteNote(root.selectedNote.id)
                             }

@@ -20,17 +20,49 @@ TextEdit {
     selectByMouse: true
     clip: true
 
+    function utf8ByteLength(str) {
+        var s = String(str || "");
+        var bytes = 0;
+        for (var i = 0; i < s.length; i++) {
+            var c = s.charCodeAt(i);
+            if (c < 0x80) {
+                bytes += 1;
+            } else if (c < 0x800) {
+                bytes += 2;
+            } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+                var next = s.charCodeAt(i + 1);
+                if (next >= 0xdc00 && next <= 0xdfff) {
+                    bytes += 4;
+                    i++;
+                } else {
+                    bytes += 3;
+                }
+            } else {
+                bytes += 3;
+            }
+        }
+        return bytes;
+    }
+
     function insertCleanText(raw) {
         if (readOnly) return;
-        var clean = String(raw || "").replace(/\u0000/g, "");
+        var clean = String(raw || "");
         if (!multiline) {
-            clean = clean.replace(/[\r\n\t\v\f]/g, " ");
+            clean = clean.replace(/[\r\n\t\v\f]/g, " ").replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
+        } else {
+            clean = clean.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "");
         }
         var start = Math.min(selectionStart, selectionEnd);
         var end = Math.max(selectionStart, selectionEnd);
         var room = maxLength > 0 ? Math.max(0, maxLength - (length - (end - start))) : clean.length;
         if (clean.length > room) {
             clean = clean.substring(0, room);
+            if (clean.length > 0) {
+                var last = clean.charCodeAt(clean.length - 1);
+                if (last >= 0xd800 && last <= 0xdbff) {
+                    clean = clean.substring(0, clean.length - 1);
+                }
+            }
         }
         if (clean.length === 0 && start === end) return;
         if (end > start) {
@@ -56,6 +88,13 @@ TextEdit {
         pasteProcess.running = true;
     }
 
+    Component.onDestruction: {
+        pasteProcess.collectedText = "";
+        pasteProcess.collectedBytes = 0;
+        pasteProcess.overflowed = false;
+        if (pasteProcess.running) pasteProcess.running = false;
+    }
+
     Process {
         id: pasteProcess
         property int collectedBytes: 0
@@ -66,12 +105,14 @@ TextEdit {
             splitMarker: ""
             onRead: (chunk) => {
                 if (pasteProcess.overflowed) {
+                    pasteProcess.collectedText = "";
                     pasteProcess.running = false;
                     return;
                 }
-                pasteProcess.collectedBytes += chunk.length;
+                pasteProcess.collectedBytes += control.utf8ByteLength(chunk);
                 if (pasteProcess.collectedBytes > control.maxPasteBytes) {
                     pasteProcess.overflowed = true;
+                    pasteProcess.collectedText = "";
                     pasteProcess.running = false;
                     return;
                 }
@@ -80,12 +121,17 @@ TextEdit {
         }
 
         onExited: (exitCode) => {
-            if (overflowed || exitCode === 124 || exitCode === 137) {
+            var pasted = collectedText;
+            var wasOverflowed = overflowed;
+            collectedText = "";
+            collectedBytes = 0;
+            overflowed = false;
+            if (wasOverflowed || exitCode === 124 || exitCode === 137) {
                 control.pasteNotice = "Clipboard content exceeded byte limit or timed out.";
                 return;
             }
-            if (exitCode !== 0 || collectedText.length === 0) return;
-            control.insertCleanText(collectedText);
+            if (exitCode !== 0 || pasted.length === 0) return;
+            control.insertCleanText(pasted);
         }
     }
 
@@ -118,8 +164,15 @@ TextEdit {
         control.pasteNotice = "";
         if (maxLength > 0 && text.length > maxLength) {
             var pos = cursorPosition;
-            text = text.slice(0, maxLength);
-            cursorPosition = Math.min(pos, maxLength);
+            var trimmed = text.slice(0, maxLength);
+            if (trimmed.length > 0) {
+                var last = trimmed.charCodeAt(trimmed.length - 1);
+                if (last >= 0xd800 && last <= 0xdbff) {
+                    trimmed = trimmed.slice(0, -1);
+                }
+            }
+            text = trimmed;
+            cursorPosition = Math.min(pos, trimmed.length);
         }
     }
 

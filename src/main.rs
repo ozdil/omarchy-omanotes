@@ -3,11 +3,11 @@ mod storage;
 mod subproc;
 mod sync;
 
+use crypto::{zeroize_bytes, ZeroizingPassword};
 use std::env;
+use std::io::{BufRead, BufReader, Read};
 use std::time::{SystemTime, UNIX_EPOCH};
 use storage::{AppState, ChecklistItem, Note};
-
-use std::io::Read;
 
 const MAX_PAYLOAD_BYTES: u64 = 262_144; // 256 KiB strict cap to prevent memory exhaustion / DoS
 
@@ -64,54 +64,141 @@ struct PasswordPayload {
     password: String,
 }
 
-fn read_framed_stdin<T: serde::de::DeserializeOwned>() -> Result<T, String> {
-    let stdin = std::io::stdin();
-    let mut handle = stdin.lock().take(MAX_PAYLOAD_BYTES + 1);
+/// Reads a bounded JSON payload from `reader`, supporting both single-line framed writes
+/// over an open pipe (returns as soon as a complete JSON object parses) and multiline/pretty
+/// JSON terminated by EOF, while strictly enforcing `MAX_PAYLOAD_BYTES`.
+fn read_framed_from_reader<R: Read, T: serde::de::DeserializeOwned>(
+    reader: R,
+) -> Result<T, String> {
+    let mut buf_reader = BufReader::new(reader.take(MAX_PAYLOAD_BYTES + 1));
     let mut buffer = Vec::new();
-    handle
-        .read_to_end(&mut buffer)
-        .map_err(|_| "Failed to read payload from stdin".to_string())?;
+    let mut line = Vec::new();
 
-    if buffer.len() as u64 > MAX_PAYLOAD_BYTES {
-        return Err(format!(
-            "Payload exceeds strict maximum size limit of {} bytes",
-            MAX_PAYLOAD_BYTES
-        ));
+    loop {
+        line.clear();
+        let n = buf_reader
+            .read_until(b'\n', &mut line)
+            .map_err(|_| "Failed to read payload from stdin".to_string())?;
+        if n == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&line);
+        if buffer.len() as u64 > MAX_PAYLOAD_BYTES {
+            zeroize_bytes(&mut line);
+            zeroize_bytes(&mut buffer);
+            return Err(format!(
+                "Payload exceeds strict maximum size limit of {} bytes",
+                MAX_PAYLOAD_BYTES
+            ));
+        }
+        if let Ok(text) = std::str::from_utf8(&buffer) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if let Ok(parsed) = serde_json::from_str::<T>(trimmed) {
+                    zeroize_bytes(&mut line);
+                    zeroize_bytes(&mut buffer);
+                    return Ok(parsed);
+                }
+            }
+        }
     }
 
-    let text = std::str::from_utf8(&buffer).map_err(|e| format!("Invalid UTF-8 payload: {}", e))?;
+    let text = match std::str::from_utf8(&buffer) {
+        Ok(s) => s,
+        Err(e) => {
+            zeroize_bytes(&mut buffer);
+            return Err(format!("Invalid UTF-8 payload: {}", e));
+        }
+    };
     let trimmed = text.trim();
     if trimmed.is_empty() {
+        zeroize_bytes(&mut buffer);
         return Err("Payload on stdin is empty".to_string());
     }
-    serde_json::from_str::<T>(trimmed).map_err(|e| format!("Invalid JSON framing: {}", e))
+    let res =
+        serde_json::from_str::<T>(trimmed).map_err(|e| format!("Invalid JSON framing: {}", e));
+    zeroize_bytes(&mut buffer);
+    res
 }
 
-fn read_password_stdin() -> Result<String, String> {
+fn read_framed_stdin<T: serde::de::DeserializeOwned>() -> Result<T, String> {
     let stdin = std::io::stdin();
-    let mut handle = stdin.lock().take(MAX_PAYLOAD_BYTES + 1);
-    let mut buffer = Vec::new();
-    handle
-        .read_to_end(&mut buffer)
-        .map_err(|_| "Failed to read password from stdin".to_string())?;
+    read_framed_from_reader(stdin.lock())
+}
 
-    if buffer.len() as u64 > MAX_PAYLOAD_BYTES {
-        return Err(format!(
-            "Password exceeds strict maximum size limit of {} bytes",
-            MAX_PAYLOAD_BYTES
-        ));
+/// Reads a bounded password (either JSON `{"password":"..."}` or plaintext) from `reader`.
+/// Single-line writes return immediately without blocking for EOF on open pipes.
+/// All transient byte buffers are zeroized before returning.
+fn read_password_from_reader<R: Read>(reader: R) -> Result<ZeroizingPassword, String> {
+    let mut buf_reader = BufReader::new(reader.take(MAX_PAYLOAD_BYTES + 1));
+    let mut buffer = Vec::new();
+    let mut line = Vec::new();
+
+    loop {
+        line.clear();
+        let n = buf_reader
+            .read_until(b'\n', &mut line)
+            .map_err(|_| "Failed to read password from stdin".to_string())?;
+        if n == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&line);
+        if buffer.len() as u64 > MAX_PAYLOAD_BYTES {
+            zeroize_bytes(&mut line);
+            zeroize_bytes(&mut buffer);
+            return Err(format!(
+                "Password exceeds strict maximum size limit of {} bytes",
+                MAX_PAYLOAD_BYTES
+            ));
+        }
+
+        if let Ok(text) = std::str::from_utf8(&buffer) {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                zeroize_bytes(&mut line);
+                zeroize_bytes(&mut buffer);
+                return Ok(ZeroizingPassword::empty());
+            }
+            if !trimmed.starts_with('{') {
+                let pw = ZeroizingPassword::from(trimmed.to_string());
+                zeroize_bytes(&mut line);
+                zeroize_bytes(&mut buffer);
+                return Ok(pw);
+            }
+            if let Ok(val) = serde_json::from_str::<PasswordPayload>(trimmed) {
+                let pw = ZeroizingPassword::from(val.password);
+                zeroize_bytes(&mut line);
+                zeroize_bytes(&mut buffer);
+                return Ok(pw);
+            }
+        }
     }
 
-    let text =
-        std::str::from_utf8(&buffer).map_err(|e| format!("Invalid UTF-8 password: {}", e))?;
+    zeroize_bytes(&mut line);
+    let text = match std::str::from_utf8(&buffer) {
+        Ok(s) => s,
+        Err(e) => {
+            zeroize_bytes(&mut buffer);
+            return Err(format!("Invalid UTF-8 password: {}", e));
+        }
+    };
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Ok(String::new());
+        zeroize_bytes(&mut buffer);
+        return Ok(ZeroizingPassword::empty());
     }
-    if let Ok(val) = serde_json::from_str::<PasswordPayload>(trimmed) {
-        return Ok(val.password);
-    }
-    Ok(trimmed.to_string())
+    let pw = if let Ok(val) = serde_json::from_str::<PasswordPayload>(trimmed) {
+        ZeroizingPassword::from(val.password)
+    } else {
+        ZeroizingPassword::from(trimmed.to_string())
+    };
+    zeroize_bytes(&mut buffer);
+    Ok(pw)
+}
+
+fn read_password_stdin() -> Result<ZeroizingPassword, String> {
+    let stdin = std::io::stdin();
+    read_password_from_reader(stdin.lock())
 }
 
 fn now_secs() -> u64 {
@@ -122,9 +209,29 @@ fn now_secs() -> u64 {
 }
 
 fn generate_id() -> String {
-    let mut bytes = [0u8; 8];
-    let _ = getrandom::getrandom(&mut bytes);
-    format!("{:x}", u64::from_le_bytes(bytes))
+    match storage::try_fastrand() {
+        Ok(v) => format!("{:x}", v),
+        Err(e) => {
+            eprintln!("Security Error: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn truncate_title_utf8(first_line: &str, max_chars: usize) -> String {
+    if first_line.chars().count() > max_chars {
+        let prefix: String = first_line.chars().take(max_chars).collect();
+        format!("{}...", prefix)
+    } else {
+        first_line.to_string()
+    }
+}
+
+fn persist_or_exit(state: &AppState) {
+    if let Err(e) = storage::save_app_state(state) {
+        eprintln!("Storage error: {}", e);
+        std::process::exit(1);
+    }
 }
 
 fn print_json_state(state: &AppState) {
@@ -154,10 +261,23 @@ fn print_json_state(state: &AppState) {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let mut state = storage::load_app_state();
 
-    // If state is completely empty, insert a helpful welcome note
-    if state.notes.is_empty() {
+    if args.len() >= 2 && args[1] == "--version" {
+        println!("omanotes-engine {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
+    let (mut state, notes_exists) = match storage::load_app_state_checked() {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("Storage initialization error: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    // Only seed welcome notes when notes.json genuinely does not exist on disk
+    // (never overwrite symlinks or corrupt files).
+    if !notes_exists && state.notes.is_empty() {
         let welcome_note = Note {
             id: generate_id(),
             title: "Welcome to OmaNotes!".to_string(),
@@ -227,11 +347,7 @@ fn main() {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
                         let first_line = trimmed.lines().next().unwrap_or("Clipboard Note");
-                        let title = if first_line.len() > 40 {
-                            format!("{}...", &first_line[..40])
-                        } else {
-                            first_line.to_string()
-                        };
+                        let title = truncate_title_utf8(first_line, 40);
                         let is_checklist = trimmed.contains('\n');
                         let mut items = Vec::new();
                         if is_checklist {
@@ -265,7 +381,7 @@ fn main() {
                             updated_at: now_secs(),
                         };
                         state.notes.insert(0, new_note);
-                        let _ = storage::save_app_state(&state);
+                        persist_or_exit(&state);
                     }
                 }
             }
@@ -382,7 +498,7 @@ fn main() {
                 },
             };
             state.notes.insert(0, new_note);
-            let _ = storage::save_app_state(&state);
+            persist_or_exit(&state);
             print_json_state(&state);
         }
         "--duplicate" => {
@@ -398,7 +514,7 @@ fn main() {
                 dup.created_at = now_secs();
                 dup.updated_at = now_secs();
                 state.notes.insert(0, dup);
-                let _ = storage::save_app_state(&state);
+                persist_or_exit(&state);
             }
             print_json_state(&state);
         }
@@ -411,7 +527,7 @@ fn main() {
             if let Some(note) = state.notes.iter_mut().find(|n| &n.id == id) {
                 note.checklist_items.retain(|item| !item.checked);
                 note.updated_at = now_secs();
-                let _ = storage::save_app_state(&state);
+                persist_or_exit(&state);
             }
             print_json_state(&state);
         }
@@ -476,7 +592,7 @@ fn main() {
             };
 
             state.notes.insert(0, new_note);
-            let _ = storage::save_app_state(&state);
+            persist_or_exit(&state);
             print_json_state(&state);
         }
         "--delete" => {
@@ -486,7 +602,7 @@ fn main() {
             }
             let id = &args[2];
             state.notes.retain(|n| &n.id != id);
-            let _ = storage::save_app_state(&state);
+            persist_or_exit(&state);
             print_json_state(&state);
         }
         "--toggle-pin" => {
@@ -498,7 +614,7 @@ fn main() {
             if let Some(note) = state.notes.iter_mut().find(|n| &n.id == id) {
                 note.pinned = !note.pinned;
                 note.updated_at = now_secs();
-                let _ = storage::save_app_state(&state);
+                persist_or_exit(&state);
             }
             print_json_state(&state);
         }
@@ -511,7 +627,7 @@ fn main() {
             if let Some(note) = state.notes.iter_mut().find(|n| &n.id == id) {
                 note.archived = !note.archived;
                 note.updated_at = now_secs();
-                let _ = storage::save_app_state(&state);
+                persist_or_exit(&state);
             }
             print_json_state(&state);
         }
@@ -525,7 +641,7 @@ fn main() {
             if let Some(note) = state.notes.iter_mut().find(|n| &n.id == id) {
                 note.color = color.clone();
                 note.updated_at = now_secs();
-                let _ = storage::save_app_state(&state);
+                persist_or_exit(&state);
             }
             print_json_state(&state);
         }
@@ -540,7 +656,7 @@ fn main() {
                 if let Some(item) = note.checklist_items.iter_mut().find(|i| &i.id == item_id) {
                     item.checked = !item.checked;
                     note.updated_at = now_secs();
-                    let _ = storage::save_app_state(&state);
+                    persist_or_exit(&state);
                 }
             }
             print_json_state(&state);
@@ -564,7 +680,7 @@ fn main() {
                     checked: false,
                 });
                 note.updated_at = now_secs();
-                let _ = storage::save_app_state(&state);
+                persist_or_exit(&state);
             }
             print_json_state(&state);
         }
@@ -586,7 +702,7 @@ fn main() {
                 }
                 note.content = payload.content;
                 note.updated_at = now_secs();
-                let _ = storage::save_app_state(&state);
+                persist_or_exit(&state);
             }
             print_json_state(&state);
         }
@@ -607,12 +723,16 @@ fn main() {
             } else {
                 state.e2ee_enabled = true;
                 if state.salt.is_empty() {
-                    if let Ok(s) = crypto::generate_salt() {
-                        state.salt = hex::encode(s);
+                    match crypto::generate_salt() {
+                        Ok(s) => state.salt = hex::encode(s),
+                        Err(e) => {
+                            eprintln!("Key setup error: {}", e);
+                            std::process::exit(1);
+                        }
                     }
                 }
             }
-            let _ = storage::save_app_state(&state);
+            persist_or_exit(&state);
             print_json_state(&state);
         }
         "--set-cloud" => {
@@ -627,11 +747,21 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            state.cloud.provider = payload.provider;
-            state.cloud.rclone_remote = payload.rclone_remote;
-            state.cloud.git_remote = payload.git_remote;
-            state.cloud.auto_sync = payload.auto_sync;
-            let _ = storage::save_app_state(&state);
+            let candidate = storage::CloudConfig {
+                provider: payload.provider,
+                rclone_remote: payload.rclone_remote,
+                git_remote: payload.git_remote,
+                auto_sync: payload.auto_sync,
+                last_synced_at: state.cloud.last_synced_at,
+                last_sync_status: state.cloud.last_sync_status.clone(),
+                last_sync_msg: state.cloud.last_sync_msg.clone(),
+            };
+            if let Err(e) = sync::validate_cloud_config(&candidate) {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+            state.cloud = candidate;
+            persist_or_exit(&state);
             print_json_state(&state);
         }
         "--sync" => {
@@ -639,8 +769,19 @@ fn main() {
                 eprintln!("Security Error: E2EE password is prohibited in process arguments to prevent /proc/<pid>/cmdline leaks. Pass password via stdin.");
                 std::process::exit(1);
             }
-            let password = read_password_stdin().unwrap_or_default();
-            let res = sync::sync_cloud(&mut state, &password);
+            let password = match read_password_stdin() {
+                Ok(p) => p,
+                Err(e) => {
+                    let output = serde_json::json!({
+                        "success": false,
+                        "message": e,
+                        "cloud": state.cloud,
+                    });
+                    println!("{}", output);
+                    std::process::exit(1);
+                }
+            };
+            let res = sync::sync_cloud(&mut state, password.as_str());
             let output = serde_json::json!({
                 "success": res.success,
                 "message": res.message,
@@ -653,8 +794,19 @@ fn main() {
                 eprintln!("Security Error: E2EE password is prohibited in process arguments to prevent /proc/<pid>/cmdline leaks. Pass password via stdin.");
                 std::process::exit(1);
             }
-            let password = read_password_stdin().unwrap_or_default();
-            let res = sync::pull_cloud(&mut state, &password);
+            let password = match read_password_stdin() {
+                Ok(p) => p,
+                Err(e) => {
+                    let output = serde_json::json!({
+                        "success": false,
+                        "message": e,
+                        "cloud": state.cloud,
+                    });
+                    println!("{}", output);
+                    std::process::exit(1);
+                }
+            };
+            let res = sync::pull_cloud(&mut state, password.as_str());
             let output = serde_json::json!({
                 "success": res.success,
                 "message": res.message,
@@ -666,5 +818,54 @@ fn main() {
             eprintln!("Unknown command: {}", args[1]);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_truncate_title_utf8_multibyte_safe() {
+        let turkish = "Türkçe alışveriş listesi notları çok uzun bir başlık şğiöüç";
+        let truncated = truncate_title_utf8(turkish, 40);
+        assert!(truncated.ends_with("..."));
+        assert_eq!(truncated.chars().count(), 43);
+        assert_eq!(truncate_title_utf8("kısa", 40), "kısa");
+    }
+
+    #[test]
+    fn test_framed_reader_single_line_and_multiline_and_oversize() {
+        let single = b"{\"title\":\"ok\",\"content\":\"body\"}\n";
+        let parsed: AddPayload = read_framed_from_reader(Cursor::new(single)).expect("single");
+        assert_eq!(parsed.title, "ok");
+
+        let pretty = b"{\n  \"title\": \"multi\",\n  \"content\": \"line\"\n}\n";
+        let parsed_m: AddPayload = read_framed_from_reader(Cursor::new(pretty)).expect("pretty");
+        assert_eq!(parsed_m.title, "multi");
+
+        let huge = vec![b'a'; (MAX_PAYLOAD_BYTES + 10) as usize];
+        let err = read_framed_from_reader::<_, AddPayload>(Cursor::new(huge)).err();
+        assert!(err.unwrap().contains("maximum size limit"));
+    }
+
+    #[test]
+    fn test_password_reader_formats_and_zeroization() {
+        let plain = read_password_from_reader(Cursor::new(b"secret_pass\n")).expect("plain");
+        assert_eq!(plain.as_str(), "secret_pass");
+
+        let json_pw =
+            read_password_from_reader(Cursor::new(b"{\"password\":\"json_pw\"}\n")).expect("json");
+        assert_eq!(json_pw.as_str(), "json_pw");
+
+        let pretty_pw =
+            read_password_from_reader(Cursor::new(b"{\n  \"password\": \"pretty_pw\"\n}\n"))
+                .expect("pretty");
+        assert_eq!(pretty_pw.as_str(), "pretty_pw");
+
+        let err = read_password_from_reader(Cursor::new(vec![b'x'; (MAX_PAYLOAD_BYTES + 5) as usize]))
+            .err();
+        assert!(err.unwrap().contains("maximum size limit"));
     }
 }

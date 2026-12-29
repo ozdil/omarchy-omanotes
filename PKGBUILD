@@ -1,6 +1,6 @@
 # Maintainer: Ozan Özdil (ozdil) <ozan@pm.me>
 pkgname=omarchy-omanotes
-pkgver=1.4.0
+pkgver=1.5.0
 pkgrel=1
 pkgdesc="Zero-Knowledge E2EE & Cloud-Sync Google Keep clone for Omarchy Linux"
 arch=('x86_64')

@@ -13,6 +13,14 @@ ShellRoot {
         implicitHeight: 700
         color: Theme.bgBase
 
+        onVisibleChanged: {
+            if (!visible) {
+                mainWin.clearTransientState();
+            } else {
+                mainWin.refresh();
+            }
+        }
+
         MainWindow {
             id: mainWin
             anchors.fill: parent
@@ -21,6 +29,16 @@ ShellRoot {
 
     IpcHandler {
         target: "ozdil.omanotes"
+
+        function open(): bool {
+            win.visible = true;
+            return true;
+        }
+
+        function close(): bool {
+            win.visible = false;
+            return false;
+        }
 
         function toggle(): bool {
             win.visible = !win.visible;

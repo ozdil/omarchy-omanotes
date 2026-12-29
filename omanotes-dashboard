@@ -9,19 +9,34 @@ fi
 
 # Re-exec through fixed trusted shell under sanitized environment (/usr/bin/env -i)
 if [ "${OMANOTES_SECURE_ENV:-0}" != "1" ]; then
-    exec /usr/bin/env -i \
-        PATH="/usr/bin:/bin:${HOME}/.local/bin:${HOME}/.cargo/bin" \
-        HOME="${HOME}" \
-        USER="${USER:-$(/usr/bin/id -un 2>/dev/null || echo "user")}" \
-        LANG="${LANG:-C.UTF-8}" \
-        LC_ALL="${LC_ALL:-C.UTF-8}" \
-        DISPLAY="${DISPLAY:-}" \
-        WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
-        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(/usr/bin/id -u 2>/dev/null || echo 1000)}" \
-        XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}" \
-        XDG_CACHE_HOME="${XDG_CACHE_HOME:-${HOME}/.cache}" \
-        OMANOTES_SECURE_ENV=1 \
-        /bin/bash -p "$0" "$@"
+    ENV_ARGS=(
+        "PATH=/usr/bin:/bin:${HOME}/.local/bin:${HOME}/.cargo/bin"
+        "HOME=${HOME}"
+        "USER=${USER:-$(/usr/bin/id -un 2>/dev/null || echo "user")}"
+        "LANG=${LANG:-C.UTF-8}"
+        "LC_ALL=${LC_ALL:-C.UTF-8}"
+        "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(/usr/bin/id -u 2>/dev/null || echo 1000)}"
+        "XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-${HOME}/.config}"
+        "XDG_CACHE_HOME=${XDG_CACHE_HOME:-${HOME}/.cache}"
+        "XDG_DATA_HOME=${XDG_DATA_HOME:-${HOME}/.local/share}"
+        "XDG_STATE_HOME=${XDG_STATE_HOME:-${HOME}/.local/state}"
+        "OMANOTES_SECURE_ENV=1"
+    )
+    for opt_var in \
+        OMARCHY_PATH \
+        WAYLAND_DISPLAY \
+        DISPLAY \
+        DBUS_SESSION_BUS_ADDRESS \
+        XDG_CURRENT_DESKTOP \
+        XDG_SESSION_TYPE \
+        HYPRLAND_INSTANCE_SIGNATURE \
+        QT_QPA_PLATFORM
+    do
+        if [ -n "${!opt_var:-}" ]; then
+            ENV_ARGS+=("${opt_var}=${!opt_var}")
+        fi
+    done
+    exec /usr/bin/env -i "${ENV_ARGS[@]}" /bin/bash -p "$0" "$@"
 fi
 
 # Reject unexpected build and loader controls before building or launching
@@ -36,6 +51,24 @@ DIR="$(cd "$(/usr/bin/dirname "$(/usr/bin/realpath "${BASH_SOURCE[0]}")")" && /u
 BIN="${DIR}/omanotes-engine"
 STAMP="${DIR}/.engine-provenance"
 
+# Parse mode flags
+MODE="auto"
+if [[ "${1:-}" == "--cli" ]]; then
+    MODE="cli"
+    shift
+elif [[ "${1:-}" == "--standalone" ]]; then
+    MODE="standalone"
+    shift
+fi
+
+# Resolve trusted omarchy-shell binary
+OMARCHY_SHELL_BIN=""
+if [[ -x /usr/bin/omarchy-shell ]]; then
+    OMARCHY_SHELL_BIN="/usr/bin/omarchy-shell"
+elif [[ -n "${OMARCHY_PATH:-}" && "${OMARCHY_PATH}" == /* && "${OMARCHY_PATH}" != *..* && -x "${OMARCHY_PATH}/bin/omarchy-shell" ]]; then
+    OMARCHY_SHELL_BIN="${OMARCHY_PATH}/bin/omarchy-shell"
+fi
+
 # Resolve trusted quickshell binary
 QUICKSHELL_BIN=""
 if [[ -x /usr/bin/quickshell ]]; then
@@ -46,19 +79,44 @@ elif [[ -x "${HOME}/.local/bin/quickshell" ]]; then
     QUICKSHELL_BIN="${HOME}/.local/bin/quickshell"
 fi
 
-# Prefer native Quickshell standalone UI if available
-if [[ "${1:-}" != "--cli" && -n "${QUICKSHELL_BIN}" ]]; then
-    if "${QUICKSHELL_BIN}" ipc call ozdil.omanotes toggle >/dev/null 2>&1; then
-        exit 0
+# Resolve standalone QML entrypoint (works both from plugin dir and ~/.local/bin)
+QML_SHELL=""
+for candidate in \
+    "${DIR}/qml/shell.qml" \
+    "${XDG_CONFIG_HOME}/omarchy/plugins/ozdil.omanotes/qml/shell.qml" \
+    "/usr/share/omarchy/plugins/ozdil.omanotes/qml/shell.qml" \
+    "/usr/lib/omarchy/plugins/omanotes/qml/shell.qml"
+do
+    if [[ -f "${candidate}" ]]; then
+        QML_SHELL="${candidate}"
+        break
     fi
-    QML_SHELL="${DIR}/qml/shell.qml"
-    if [[ -f "${QML_SHELL}" ]]; then
-        exec "${QUICKSHELL_BIN}" -p "${QML_SHELL}"
+done
+
+if [[ "${MODE}" == "standalone" ]]; then
+    if [[ -z "${QUICKSHELL_BIN}" || -z "${QML_SHELL}" ]]; then
+        echo "Error: quickshell or qml/shell.qml not found for --standalone mode" >&2
+        exit 1
     fi
+    exec "${QUICKSHELL_BIN}" -p "${QML_SHELL}"
 fi
 
-if [[ "${1:-}" == "--cli" ]]; then
-    shift
+if [[ "${MODE}" == "auto" ]]; then
+    # Prefer Omarchy shell IPC toggle first
+    if [[ -n "${OMARCHY_SHELL_BIN}" ]]; then
+        if "${OMARCHY_SHELL_BIN}" ozdil.omanotes toggle >/dev/null 2>&1; then
+            exit 0
+        fi
+    fi
+    # Fallback to Quickshell IPC toggle, then standalone window
+    if [[ -n "${QUICKSHELL_BIN}" ]]; then
+        if "${QUICKSHELL_BIN}" ipc call ozdil.omanotes toggle >/dev/null 2>&1; then
+            exit 0
+        fi
+        if [[ -n "${QML_SHELL}" ]]; then
+            exec "${QUICKSHELL_BIN}" -p "${QML_SHELL}"
+        fi
+    fi
 fi
 
 # Resolve trusted cargo binary
@@ -139,5 +197,3 @@ if [[ -z "${CURRENT_BIN_HASH}" || "${CURRENT_BIN_HASH}" != "${STORED_BIN}" ]]; t
 fi
 
 exec "${BIN}" "$@"
-
-

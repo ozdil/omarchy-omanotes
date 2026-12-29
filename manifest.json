@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ozdil.omanotes",
   "name": "OmaNotes",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "author": "Ozan Özdil (ozdil)",
   "license": "MIT",
   "description": "Zero-Knowledge E2EE Google Keep alternative for Omarchy Linux with Argon2id v2 KDF, encrypted checklists, and cloud sync.",
@@ -26,7 +26,20 @@
       "todo",
       "notepad"
     ],
-    "allowMultiple": false
-  },
-  "verified": true
+    "allowMultiple": false,
+    "defaults": {
+      "autoRefreshSec": 10
+    },
+    "schema": [
+      {
+        "key": "autoRefreshSec",
+        "type": "integer",
+        "label": "Auto-refresh interval while open (seconds)",
+        "min": 5,
+        "max": 300,
+        "step": 5,
+        "defaultValue": 10
+      }
+    ]
+  }
 }

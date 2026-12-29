@@ -1,5 +1,5 @@
-use crate::crypto::{self, EncryptedEnvelope};
-use crate::storage::{self, AppState};
+use crate::crypto::{self, EncryptedEnvelope, ZeroizingVec};
+use crate::storage::{self, AppState, CloudConfig};
 use crate::subproc::{run_cmd_bounded, run_cmd_stream_to_file};
 use std::fs;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -18,8 +18,99 @@ pub fn now_secs() -> u64 {
         .as_secs()
 }
 
-/// Prepares the encrypted envelope for cloud export
-pub fn export_encrypted_envelope(state: &AppState, password: &str) -> Result<PathBuf, String> {
+/// Validates a remote target string against CLI option injection, control chars,
+/// and plaintext `http://` URLs.
+pub fn validate_remote_target(target: &str, label: &str) -> Result<(), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!(
+            "Security Error: {} must not start with '-'",
+            label
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "Security Error: {} must not contain control characters",
+            label
+        ));
+    }
+    if trimmed.to_ascii_lowercase().contains("http://") {
+        return Err(format!(
+            "Security Error: {} must use HTTPS (plaintext http:// is rejected)",
+            label
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_cloud_config(cloud: &CloudConfig) -> Result<(), String> {
+    let provider = cloud.provider.trim().to_ascii_lowercase();
+    match provider.as_str() {
+        "" | "none" | "rclone" | "git" => {}
+        other => return Err(format!("Unsupported cloud provider: {}", other)),
+    }
+    validate_remote_target(&cloud.rclone_remote, "rclone remote")?;
+    validate_remote_target(&cloud.git_remote, "git remote path")?;
+    Ok(())
+}
+
+fn expand_home_prefix(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var("HOME")
+            .map_err(|_| "HOME is not set; cannot expand '~/' path".to_string())?;
+        let home_path = PathBuf::from(home);
+        if !home_path.is_absolute() {
+            return Err("HOME must be an absolute path".to_string());
+        }
+        return Ok(home_path.join(rest));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+fn collect_config_envs(include_git_no_prompt: bool) -> Vec<(&'static str, String)> {
+    let mut envs = Vec::new();
+    if include_git_no_prompt {
+        envs.push(("GIT_TERMINAL_PROMPT", "0".to_string()));
+    }
+    for key in ["HOME", "XDG_CONFIG_HOME"] {
+        if let Ok(val) = std::env::var(key) {
+            if !val.is_empty() && Path::new(&val).is_absolute() {
+                envs.push((key, val));
+            }
+        }
+    }
+    envs
+}
+
+fn check_git_origin_https(
+    repo_str: &str,
+    env_refs: &[(&str, &str)],
+    deadline: Instant,
+) -> Result<(), String> {
+    let url_args = ["-C", repo_str, "remote", "get-url", "origin"];
+    if let Some(url_bytes) = run_cmd_bounded("/usr/bin/git", &url_args, env_refs, deadline, 4096) {
+        if let Ok(url) = std::str::from_utf8(&url_bytes) {
+            let trimmed = url.trim().to_ascii_lowercase();
+            if trimmed.starts_with("http://") {
+                return Err(
+                    "Security Error: Git origin uses insecure http://; use https:// or SSH"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Prepares the encrypted envelope for cloud export, returning `(path, envelope_bytes, salt_hex)`.
+pub fn export_encrypted_envelope(
+    state: &AppState,
+    password: &str,
+) -> Result<(PathBuf, Vec<u8>, String), String> {
     if password.trim().is_empty() {
         return Err("Cloud synchronization requires an E2EE encryption password".to_string());
     }
@@ -38,25 +129,26 @@ pub fn export_encrypted_envelope(state: &AppState, password: &str) -> Result<Pat
     };
 
     let key = crypto::derive_key(password, &salt_bytes)?;
-    let plaintext_bytes =
-        serde_json::to_vec(&state.notes).map_err(|e| format!("Serialization error: {}", e))?;
+    let plaintext_bytes = ZeroizingVec::from(
+        serde_json::to_vec(&state.notes).map_err(|e| format!("Serialization error: {}", e))?,
+    );
 
-    let envelope = crypto::encrypt_payload(&plaintext_bytes, &key, &salt_bytes)?;
+    let envelope = crypto::encrypt_payload(&plaintext_bytes, key.as_bytes(), &salt_bytes)?;
+    let salt_hex = envelope.salt.clone();
     let envelope_bytes = serde_json::to_vec_pretty(&envelope)
         .map_err(|e| format!("Envelope serialize error: {}", e))?;
 
-    let enc_path = storage::get_data_dir().join("notes.enc");
+    let enc_path = storage::try_get_data_dir()?.join("notes.enc");
     storage::atomic_write_0600(&enc_path, &envelope_bytes)?;
 
-    Ok(enc_path)
+    Ok((enc_path, envelope_bytes, salt_hex))
 }
 
-/// Imports and decrypts a remote envelope into local notes
-#[allow(dead_code)]
+/// Imports and decrypts a remote envelope into local notes, returning `(notes, salt_hex)`.
 pub fn import_encrypted_envelope(
     enc_path: &Path,
     password: &str,
-) -> Result<Vec<storage::Note>, String> {
+) -> Result<(Vec<storage::Note>, String), String> {
     let bytes = storage::safe_read_0600(enc_path)?;
     let envelope: EncryptedEnvelope =
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid envelope JSON: {}", e))?;
@@ -66,12 +158,12 @@ pub fn import_encrypted_envelope(
     let notes: Vec<storage::Note> = serde_json::from_slice(&decrypted_bytes)
         .map_err(|e| format!("Decrypted payload is not valid notes JSON: {}", e))?;
 
-    Ok(notes)
+    Ok((notes, envelope.salt))
 }
 
 /// Synchronizes encrypted notes to/from configured cloud provider
 pub fn sync_cloud(state: &mut AppState, password: &str) -> SyncResult {
-    let provider = state.cloud.provider.to_lowercase();
+    let provider = state.cloud.provider.trim().to_ascii_lowercase();
     if provider == "none" || provider.is_empty() {
         return SyncResult {
             success: true,
@@ -79,8 +171,18 @@ pub fn sync_cloud(state: &mut AppState, password: &str) -> SyncResult {
         };
     }
 
-    let enc_file = match export_encrypted_envelope(state, password) {
-        Ok(p) => p,
+    if let Err(e) = validate_cloud_config(&state.cloud) {
+        state.cloud.last_sync_status = "error".to_string();
+        state.cloud.last_sync_msg = e.clone();
+        let _ = storage::save_app_state(state);
+        return SyncResult {
+            success: false,
+            message: e,
+        };
+    }
+
+    let (enc_file, envelope_bytes, salt_hex) = match export_encrypted_envelope(state, password) {
+        Ok(res) => res,
         Err(e) => {
             state.cloud.last_sync_status = "error".to_string();
             state.cloud.last_sync_msg = e.clone();
@@ -91,6 +193,10 @@ pub fn sync_cloud(state: &mut AppState, password: &str) -> SyncResult {
             };
         }
     };
+
+    if state.salt.is_empty() {
+        state.salt = salt_hex;
+    }
 
     let enc_file_str = match enc_file.to_str() {
         Some(s) => s,
@@ -114,13 +220,15 @@ pub fn sync_cloud(state: &mut AppState, password: &str) -> SyncResult {
 
             let remote_dest = format!(
                 "{}/notes.enc",
-                state.cloud.rclone_remote.trim_end_matches('/')
+                state.cloud.rclone_remote.trim().trim_end_matches('/')
             );
             let deadline = Instant::now() + Duration::from_secs(30);
+            let envs = collect_config_envs(false);
+            let env_refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
-            // rclone copyto <local> <remote>
-            let args = ["copyto", enc_file_str, &remote_dest];
-            let out = run_cmd_bounded("/usr/bin/rclone", &args, &[], deadline, 65536);
+            // rclone copyto -- <local> <remote>
+            let args = ["copyto", "--", enc_file_str, &remote_dest];
+            let out = run_cmd_bounded("/usr/bin/rclone", &args, &env_refs, deadline, 65536);
 
             if out.is_some() {
                 state.cloud.last_synced_at = now_secs();
@@ -153,12 +261,30 @@ pub fn sync_cloud(state: &mut AppState, password: &str) -> SyncResult {
                 };
             }
 
-            let repo_path = PathBuf::from(state.cloud.git_remote.trim());
-            if !repo_path.exists() {
-                return SyncResult {
-                    success: false,
-                    message: format!("Git repo path does not exist: {:?}", repo_path),
-                };
+            let repo_path = match expand_home_prefix(&state.cloud.git_remote) {
+                Ok(p) => p,
+                Err(e) => {
+                    return SyncResult {
+                        success: false,
+                        message: e,
+                    };
+                }
+            };
+            match fs::symlink_metadata(&repo_path) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {}
+                Ok(_) => {
+                    return SyncResult {
+                        success: false,
+                        message: "Security Error: Git repo path must be a real directory"
+                            .to_string(),
+                    };
+                }
+                Err(_) => {
+                    return SyncResult {
+                        success: false,
+                        message: format!("Git repo path does not exist: {:?}", repo_path),
+                    };
+                }
             }
 
             let repo_str = match repo_path.to_str() {
@@ -172,24 +298,28 @@ pub fn sync_cloud(state: &mut AppState, password: &str) -> SyncResult {
             };
 
             let target_file = repo_path.join("notes.enc");
-            if let Err(e) = fs::copy(&enc_file, &target_file) {
+            if let Err(e) = storage::atomic_write_0600_existing_dir(&target_file, &envelope_bytes) {
                 return SyncResult {
                     success: false,
-                    message: format!("Failed to copy notes.enc to git directory: {}", e),
+                    message: format!("Failed to write notes.enc to git directory: {}", e),
                 };
             }
 
             let deadline = Instant::now() + Duration::from_secs(20);
+            let envs = collect_config_envs(true);
+            let env_refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
             // git -C <repo> add -- notes.enc
             let add_args = ["-C", repo_str, "add", "--", "notes.enc"];
-            let _ = run_cmd_bounded(
-                "/usr/bin/git",
-                &add_args,
-                &[("GIT_TERMINAL_PROMPT", "0")],
-                deadline,
-                32768,
-            );
+            if run_cmd_bounded("/usr/bin/git", &add_args, &env_refs, deadline, 32768).is_none() {
+                state.cloud.last_sync_status = "error".to_string();
+                state.cloud.last_sync_msg = "Git add failed".to_string();
+                let _ = storage::save_app_state(state);
+                return SyncResult {
+                    success: false,
+                    message: "Git add failed for notes.enc".to_string(),
+                };
+            }
 
             // Check if there are changes to commit
             let status_args = [
@@ -200,13 +330,8 @@ pub fn sync_cloud(state: &mut AppState, password: &str) -> SyncResult {
                 "--",
                 "notes.enc",
             ];
-            let status_out = run_cmd_bounded(
-                "/usr/bin/git",
-                &status_args,
-                &[("GIT_TERMINAL_PROMPT", "0")],
-                deadline,
-                4096,
-            );
+            let status_out =
+                run_cmd_bounded("/usr/bin/git", &status_args, &env_refs, deadline, 4096);
             let has_changes = status_out.map(|b| !b.is_empty()).unwrap_or(false);
 
             if has_changes {
@@ -220,38 +345,41 @@ pub fn sync_cloud(state: &mut AppState, password: &str) -> SyncResult {
                     "--",
                     "notes.enc",
                 ];
-                let _ = run_cmd_bounded(
-                    "/usr/bin/git",
-                    &commit_args,
-                    &[("GIT_TERMINAL_PROMPT", "0")],
-                    deadline,
-                    32768,
-                );
+                if run_cmd_bounded("/usr/bin/git", &commit_args, &env_refs, deadline, 32768)
+                    .is_none()
+                {
+                    state.cloud.last_sync_status = "error".to_string();
+                    state.cloud.last_sync_msg = "Git commit failed".to_string();
+                    let _ = storage::save_app_state(state);
+                    return SyncResult {
+                        success: false,
+                        message: "Git commit failed (verify user.name and user.email)".to_string(),
+                    };
+                }
             }
 
             // Check if remote exists
             let remote_args = ["-C", repo_str, "remote"];
-            let remote_out = run_cmd_bounded(
-                "/usr/bin/git",
-                &remote_args,
-                &[("GIT_TERMINAL_PROMPT", "0")],
-                deadline,
-                4096,
-            );
+            let remote_out =
+                run_cmd_bounded("/usr/bin/git", &remote_args, &env_refs, deadline, 4096);
             let has_remote = remote_out
                 .map(|b| !b.trim_ascii().is_empty())
                 .unwrap_or(false);
 
             if has_remote {
+                if let Err(e) = check_git_origin_https(repo_str, &env_refs, deadline) {
+                    state.cloud.last_sync_status = "error".to_string();
+                    state.cloud.last_sync_msg = e.clone();
+                    let _ = storage::save_app_state(state);
+                    return SyncResult {
+                        success: false,
+                        message: e,
+                    };
+                }
                 // git -C <repo> push -- origin HEAD
                 let push_args = ["-C", repo_str, "push", "--", "origin", "HEAD"];
-                let push_out = run_cmd_bounded(
-                    "/usr/bin/git",
-                    &push_args,
-                    &[("GIT_TERMINAL_PROMPT", "0")],
-                    deadline,
-                    32768,
-                );
+                let push_out =
+                    run_cmd_bounded("/usr/bin/git", &push_args, &env_refs, deadline, 32768);
                 if push_out.is_none() {
                     state.cloud.last_sync_status = "error".to_string();
                     state.cloud.last_sync_msg = "Git push failed".to_string();
@@ -308,8 +436,26 @@ impl Drop for StagingCleanupGuard {
 
 /// Pulls and decrypts remote notes into local state
 pub fn pull_cloud(state: &mut AppState, password: &str) -> SyncResult {
-    let provider = state.cloud.provider.to_lowercase();
-    let data_dir = storage::get_data_dir();
+    if let Err(e) = validate_cloud_config(&state.cloud) {
+        state.cloud.last_sync_status = "error".to_string();
+        state.cloud.last_sync_msg = e.clone();
+        let _ = storage::save_app_state(state);
+        return SyncResult {
+            success: false,
+            message: e,
+        };
+    }
+
+    let provider = state.cloud.provider.trim().to_ascii_lowercase();
+    let data_dir = match storage::try_get_data_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            return SyncResult {
+                success: false,
+                message: e,
+            };
+        }
+    };
     if let Err(e) = storage::ensure_dir_0700(&data_dir) {
         return SyncResult {
             success: false,
@@ -317,11 +463,21 @@ pub fn pull_cloud(state: &mut AppState, password: &str) -> SyncResult {
         };
     }
 
+    let rand_id = match storage::try_fastrand() {
+        Ok(v) => v,
+        Err(e) => {
+            return SyncResult {
+                success: false,
+                message: e,
+            };
+        }
+    };
+
     let local_enc = data_dir.join("notes.enc");
     let staging_enc = data_dir.join(format!(
         ".tmp_cloud_restore_{}_{}",
         std::process::id(),
-        storage::fastrand()
+        rand_id
     ));
 
     let mut staging_guard = StagingCleanupGuard {
@@ -341,14 +497,15 @@ pub fn pull_cloud(state: &mut AppState, password: &str) -> SyncResult {
             }
             let remote_src = format!(
                 "{}/notes.enc",
-                state.cloud.rclone_remote.trim_end_matches('/')
+                state.cloud.rclone_remote.trim().trim_end_matches('/')
             );
 
-            // Exclusively create the private staging file with mode 0600
+            // Exclusively create the private staging file with mode 0600 and O_NOFOLLOW
             let mut staging_file = match fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
+                .custom_flags(storage::O_NOFOLLOW)
                 .open(&staging_enc)
             {
                 Ok(f) => f,
@@ -359,6 +516,10 @@ pub fn pull_cloud(state: &mut AppState, password: &str) -> SyncResult {
                     };
                 }
             };
+            let _ = staging_file.set_permissions(fs::Permissions::from_mode(0o600));
+
+            let envs = collect_config_envs(false);
+            let env_refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
             // Stream remote object through parent-controlled pipe with strict byte counting
             // Terminate rclone process group at MAX_CIPHERTEXT_SIZE + 1
@@ -367,7 +528,7 @@ pub fn pull_cloud(state: &mut AppState, password: &str) -> SyncResult {
             if let Err(e) = run_cmd_stream_to_file(
                 "/usr/bin/rclone",
                 &args,
-                &[],
+                &env_refs,
                 &mut staging_file,
                 deadline,
                 MAX_CIPHERTEXT_SIZE as usize,
@@ -379,12 +540,30 @@ pub fn pull_cloud(state: &mut AppState, password: &str) -> SyncResult {
             }
         }
         "git" => {
-            let repo_path = PathBuf::from(state.cloud.git_remote.trim());
-            if !repo_path.exists() {
-                return SyncResult {
-                    success: false,
-                    message: "Git repository path does not exist".to_string(),
-                };
+            let repo_path = match expand_home_prefix(&state.cloud.git_remote) {
+                Ok(p) => p,
+                Err(e) => {
+                    return SyncResult {
+                        success: false,
+                        message: e,
+                    };
+                }
+            };
+            match fs::symlink_metadata(&repo_path) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {}
+                Ok(_) => {
+                    return SyncResult {
+                        success: false,
+                        message: "Security Error: Git repository path must be a real directory"
+                            .to_string(),
+                    };
+                }
+                Err(_) => {
+                    return SyncResult {
+                        success: false,
+                        message: "Git repository path does not exist".to_string(),
+                    };
+                }
             }
             let repo_str = match repo_path.to_str() {
                 Some(s) => s,
@@ -396,38 +575,42 @@ pub fn pull_cloud(state: &mut AppState, password: &str) -> SyncResult {
                 }
             };
 
+            let envs = collect_config_envs(true);
+            let env_refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
             // Check if remote exists, git pull
             let remote_args = ["-C", repo_str, "remote"];
-            let has_remote = run_cmd_bounded(
-                "/usr/bin/git",
-                &remote_args,
-                &[("GIT_TERMINAL_PROMPT", "0")],
-                deadline,
-                4096,
-            )
-            .map(|b| !b.trim_ascii().is_empty())
-            .unwrap_or(false);
+            let has_remote =
+                run_cmd_bounded("/usr/bin/git", &remote_args, &env_refs, deadline, 4096)
+                    .map(|b| !b.trim_ascii().is_empty())
+                    .unwrap_or(false);
 
             if has_remote {
+                if let Err(e) = check_git_origin_https(repo_str, &env_refs, deadline) {
+                    state.cloud.last_sync_status = "error".to_string();
+                    state.cloud.last_sync_msg = e.clone();
+                    let _ = storage::save_app_state(state);
+                    return SyncResult {
+                        success: false,
+                        message: e,
+                    };
+                }
                 let pull_args = ["-C", repo_str, "pull", "--", "origin", "HEAD"];
-                let _ = run_cmd_bounded(
-                    "/usr/bin/git",
-                    &pull_args,
-                    &[("GIT_TERMINAL_PROMPT", "0")],
-                    deadline,
-                    32768,
-                );
+                if run_cmd_bounded("/usr/bin/git", &pull_args, &env_refs, deadline, 32768).is_none()
+                {
+                    state.cloud.last_sync_status = "error".to_string();
+                    state.cloud.last_sync_msg = "Git pull failed".to_string();
+                    let _ = storage::save_app_state(state);
+                    return SyncResult {
+                        success: false,
+                        message: "Git pull from remote failed. Verify network or authentication."
+                            .to_string(),
+                    };
+                }
             }
 
             let remote_enc = repo_path.join("notes.enc");
-            if !remote_enc.exists() {
-                return SyncResult {
-                    success: false,
-                    message: "notes.enc does not exist in Git repository".to_string(),
-                };
-            }
-
-            // Copy bounded bytes from git repo to private staging
+            // Read directly without .exists() pre-check so dangling symlinks are rejected
             let bytes = match storage::safe_read_bounded_0600(&remote_enc, MAX_CIPHERTEXT_SIZE) {
                 Ok(b) => b,
                 Err(e) => {
@@ -457,8 +640,8 @@ pub fn pull_cloud(state: &mut AppState, password: &str) -> SyncResult {
     let _ = fs::set_permissions(&staging_enc, fs::Permissions::from_mode(0o600));
 
     // Verify bounded staging file before atomically publishing as notes.enc
-    let notes = match import_encrypted_envelope(&staging_enc, password) {
-        Ok(notes) => notes,
+    let (notes, pulled_salt) = match import_encrypted_envelope(&staging_enc, password) {
+        Ok(res) => res,
         Err(e) => {
             state.cloud.last_sync_status = "error".to_string();
             state.cloud.last_sync_msg = format!("Decryption error on pull: {}", e);
@@ -469,6 +652,17 @@ pub fn pull_cloud(state: &mut AppState, password: &str) -> SyncResult {
             };
         }
     };
+
+    // Reject pre-existing symlink at local notes.enc before publishing
+    match fs::symlink_metadata(&local_enc) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return SyncResult {
+                success: false,
+                message: "Security violation: local notes.enc is a symlink".to_string(),
+            };
+        }
+        Ok(_) | Err(_) => {}
+    }
 
     // Atomically publish validated staging file to local notes.enc
     if let Err(e) = fs::rename(&staging_enc, &local_enc) {
@@ -482,12 +676,39 @@ pub fn pull_cloud(state: &mut AppState, password: &str) -> SyncResult {
     staging_guard.active = false;
 
     state.notes = notes;
+    if !pulled_salt.is_empty() {
+        state.salt = pulled_salt;
+        state.e2ee_enabled = true;
+    }
     state.cloud.last_synced_at = now_secs();
     state.cloud.last_sync_status = "synced".to_string();
     state.cloud.last_sync_msg = "Successfully pulled and decrypted notes from cloud".to_string();
-    let _ = storage::save_app_state(state);
+    if let Err(e) = storage::save_app_state(state) {
+        return SyncResult {
+            success: false,
+            message: format!("Failed to save restored notes: {}", e),
+        };
+    }
     SyncResult {
         success: true,
         message: "Successfully pulled and decrypted notes from cloud".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_remote_target_hardening() {
+        assert!(validate_remote_target("gdrive:OmarchyNotes", "rclone").is_ok());
+        assert!(validate_remote_target("~/Documents/notes-vault", "git").is_ok());
+        assert!(validate_remote_target("/tmp/my-vault", "git").is_ok());
+
+        assert!(validate_remote_target("--config=/evil", "rclone").is_err());
+        assert!(validate_remote_target("-e ssh", "git").is_err());
+        assert!(validate_remote_target("http://insecure.example/notes", "rclone").is_err());
+        assert!(validate_remote_target("bad\nremote", "rclone").is_err());
+        assert!(validate_remote_target("bad\0remote", "git").is_err());
     }
 }

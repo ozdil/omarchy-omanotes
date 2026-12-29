@@ -25,9 +25,38 @@ extern "C" {
     fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
 }
 
+fn set_nonblocking(raw_fd: i32) {
+    // SAFETY: F_GETFL and F_SETFL are standard POSIX fcntl operations on a valid pipe descriptor.
+    unsafe {
+        let flags = fcntl(raw_fd, F_GETFL, 0);
+        if flags >= 0 {
+            let _ = fcntl(raw_fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+}
+
+fn poll_once(raw_fd: i32, deadline: Instant) -> Result<i16, std::io::Error> {
+    let now = Instant::now();
+    let remaining_ms = (deadline.saturating_duration_since(now).as_millis().min(50) as i32).max(1);
+    let mut pfd = PollFd {
+        fd: raw_fd,
+        events: POLLIN | POLLHUP | POLLERR,
+        revents: 0,
+    };
+    // SAFETY: poll() is called with a valid pointer to a single initialized PollFd struct.
+    let ret = unsafe { poll(&mut pfd, 1, remaining_ms) };
+    if ret < 0 {
+        Err(std::io::Error::last_os_error())
+    } else if ret == 0 {
+        Ok(0)
+    } else {
+        Ok(pfd.revents)
+    }
+}
+
 /// Strictly reaps a process group:
 /// 1. Sends SIGTERM (15) to -pid
-/// 2. Waits 5-10ms
+/// 2. Waits 5ms
 /// 3. Sends SIGKILL (9) to -pid to eliminate any surviving processes
 /// 4. Waits on direct child to prevent zombies
 pub fn reap_process_group(child: &mut std::process::Child, pid: i32) {
@@ -96,14 +125,7 @@ pub fn run_cmd_bounded(
     let pid = child.id() as i32;
     let mut stdout = child.stdout.take()?;
     let raw_fd = stdout.as_raw_fd();
-
-    // SAFETY: F_GETFL and F_SETFL are standard POSIX fcntl operations on a valid pipe file descriptor.
-    unsafe {
-        let flags = fcntl(raw_fd, F_GETFL, 0);
-        if flags >= 0 {
-            let _ = fcntl(raw_fd, F_SETFL, flags | O_NONBLOCK);
-        }
-    }
+    set_nonblocking(raw_fd);
 
     let mut guard = ProcessGroupGuard {
         child: &mut child,
@@ -151,29 +173,17 @@ pub fn run_cmd_bounded(
             continue;
         }
 
-        let now = Instant::now();
-        let remaining_ms =
-            (deadline.saturating_duration_since(now).as_millis().min(50) as i32).max(1);
-        let mut pfd = PollFd {
-            fd: raw_fd,
-            events: POLLIN | POLLHUP | POLLERR,
-            revents: 0,
+        let revents = match poll_once(raw_fd, deadline) {
+            Ok(0) => continue,
+            Ok(r) => r,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                failed = true;
+                break;
+            }
         };
 
-        // SAFETY: poll() is called with a valid pointer to PollFd and 1 descriptor.
-        let ret = unsafe { poll(&mut pfd, 1, remaining_ms) };
-        if ret < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            failed = true;
-            break;
-        } else if ret == 0 {
-            continue;
-        }
-
-        if pfd.revents & POLLIN != 0 {
+        if revents & POLLIN != 0 {
             loop {
                 match stdout.read(&mut chunk) {
                     Ok(0) => {
@@ -181,7 +191,7 @@ pub fn run_cmd_bounded(
                         break;
                     }
                     Ok(n) => {
-                        if buffer.len() + n > max_output_bytes {
+                        if buffer.len().saturating_add(n) > max_output_bytes {
                             let take = max_output_bytes.saturating_sub(buffer.len());
                             buffer.extend_from_slice(&chunk[..take]);
                             overrun = true;
@@ -206,14 +216,12 @@ pub fn run_cmd_bounded(
             }
         }
 
-        if pfd.revents & (POLLHUP | POLLERR) != 0 {
+        if revents & (POLLHUP | POLLERR) != 0 {
             loop {
                 match stdout.read(&mut chunk) {
-                    Ok(0) => {
-                        break;
-                    }
+                    Ok(0) => break,
                     Ok(n) => {
-                        if buffer.len() + n > max_output_bytes {
+                        if buffer.len().saturating_add(n) > max_output_bytes {
                             let take = max_output_bytes.saturating_sub(buffer.len());
                             buffer.extend_from_slice(&chunk[..take]);
                             overrun = true;
@@ -221,15 +229,9 @@ pub fn run_cmd_bounded(
                         }
                         buffer.extend_from_slice(&chunk[..n]);
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        break;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                        continue;
-                    }
-                    Err(_) => {
-                        break;
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
             stdout_closed = true;
@@ -243,9 +245,9 @@ pub fn run_cmd_bounded(
         return None;
     }
 
+    // Direct child already exited cleanly and closed stdout; disarm guard so we don't
+    // signal a potentially recycled PGID on normal exit.
     guard.active = false;
-    reap_process_group(guard.child, guard.pid);
-
     Some(buffer)
 }
 
@@ -290,14 +292,7 @@ pub fn run_cmd_stream_to_file(
         .take()
         .ok_or_else(|| "Failed to take child stdout pipe".to_string())?;
     let raw_fd = stdout.as_raw_fd();
-
-    // Set O_NONBLOCK on pipe
-    unsafe {
-        let flags = fcntl(raw_fd, F_GETFL, 0);
-        if flags >= 0 {
-            let _ = fcntl(raw_fd, F_SETFL, flags | O_NONBLOCK);
-        }
-    }
+    set_nonblocking(raw_fd);
 
     let mut guard = ProcessGroupGuard {
         child: &mut child,
@@ -342,27 +337,14 @@ pub fn run_cmd_stream_to_file(
             continue;
         }
 
-        let now = Instant::now();
-        let remaining_ms =
-            (deadline.saturating_duration_since(now).as_millis().min(50) as i32).max(1);
-        let mut pfd = PollFd {
-            fd: raw_fd,
-            events: POLLIN | POLLHUP | POLLERR,
-            revents: 0,
+        let revents = match poll_once(raw_fd, deadline) {
+            Ok(0) => continue,
+            Ok(r) => r,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("Poll error: {}", err)),
         };
 
-        let ret = unsafe { poll(&mut pfd, 1, remaining_ms) };
-        if ret < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(format!("Poll error: {}", err));
-        } else if ret == 0 {
-            continue;
-        }
-
-        if pfd.revents & POLLIN != 0 {
+        if revents & POLLIN != 0 {
             loop {
                 match stdout.read(&mut chunk) {
                     Ok(0) => {
@@ -370,8 +352,8 @@ pub fn run_cmd_stream_to_file(
                         break;
                     }
                     Ok(n) => {
-                        if total_written + n > max_bytes {
-                            // Ceiling exceeded! Guard drop will kill rclone process group!
+                        if total_written.saturating_add(n) > max_bytes {
+                            // Ceiling exceeded! Guard drop will kill process group.
                             return Err(format!(
                                 "Transfer exceeded maximum byte limit ({} bytes)",
                                 max_bytes
@@ -395,12 +377,12 @@ pub fn run_cmd_stream_to_file(
             }
         }
 
-        if pfd.revents & (POLLHUP | POLLERR) != 0 {
+        if revents & (POLLHUP | POLLERR) != 0 {
             loop {
                 match stdout.read(&mut chunk) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if total_written + n > max_bytes {
+                        if total_written.saturating_add(n) > max_bytes {
                             return Err(format!(
                                 "Transfer exceeded maximum byte limit ({} bytes)",
                                 max_bytes

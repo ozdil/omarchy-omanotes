@@ -30,45 +30,6 @@ done
 DIR="$(cd "$(/usr/bin/dirname "$(/usr/bin/realpath "${BASH_SOURCE[0]}")")" && /usr/bin/pwd)"
 cd "$DIR"
 
-CARGO_BIN=""
-if [[ -x /usr/bin/cargo ]]; then
-    CARGO_BIN="/usr/bin/cargo"
-elif [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
-    CARGO_BIN="${HOME}/.cargo/bin/cargo"
-else
-    echo "Error: cargo binary not found" >&2
-    exit 1
-fi
-
-echo "Building omanotes-engine from source..."
-TMP_BUILD_DIR="$(/usr/bin/mktemp -d -t omanotes-build.XXXXXX)"
-cleanup() {
-    /usr/bin/rm -rf "${TMP_BUILD_DIR}"
-}
-trap cleanup EXIT
-
-"${CARGO_BIN}" build --release --locked --target-dir "${TMP_BUILD_DIR}"
-/usr/bin/install -m 755 "${TMP_BUILD_DIR}/release/omanotes-engine" "${DIR}/omanotes-engine"
-
-# Bind source tree identity and installed binary SHA-256
-SOURCE_HASH=""
-if [[ -d "${DIR}/src" && -f "${DIR}/Cargo.toml" && -f "${DIR}/Cargo.lock" ]]; then
-    SOURCE_HASH="$(/usr/bin/find "${DIR}/src" "${DIR}/Cargo.toml" "${DIR}/Cargo.lock" -type f 2>/dev/null | /usr/bin/sort | /usr/bin/xargs /usr/bin/sha256sum 2>/dev/null | /usr/bin/sha256sum | /usr/bin/awk '{print $1}')"
-fi
-
-if [[ -z "${SOURCE_HASH}" ]]; then
-    echo "Security Error: Unable to compute source identity" >&2
-    exit 1
-fi
-
-BIN_HASH="$(/usr/bin/sha256sum "${DIR}/omanotes-engine" 2>/dev/null | /usr/bin/awk '{print $1}')"
-if [[ -z "${BIN_HASH}" ]]; then
-    echo "Security Error: Unable to compute engine binary digest" >&2
-    exit 1
-fi
-
-echo "${SOURCE_HASH} ${BIN_HASH}" > "${DIR}/.engine-provenance"
-
 # User state directory and installation manifest
 STATE_DIR="${HOME}/.local/state/omarchy/omanotes"
 MANIFEST_FILE="${STATE_DIR}/install_manifest.json"
@@ -98,7 +59,7 @@ except Exception:
 ' "${target}" "${MANIFEST_FILE}"
 }
 
-# Pre-installation ownership verification:
+# Pre-installation ownership verification (fail fast before compiling):
 # Refuse to overwrite foreign files, symlinks, or tampered files not matching OmaNotes manifest.
 for bin_name in "${TARGET_BINARIES[@]}"; do
     target_path="${HOME}/.local/bin/${bin_name}"
@@ -145,38 +106,84 @@ for bin_name in "${TARGET_BINARIES[@]}"; do
     fi
 done
 
+CARGO_BIN=""
+if [[ -x /usr/bin/cargo ]]; then
+    CARGO_BIN="/usr/bin/cargo"
+elif [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
+    CARGO_BIN="${HOME}/.cargo/bin/cargo"
+else
+    echo "Error: cargo binary not found" >&2
+    exit 1
+fi
+
+echo "Building omanotes-engine from source..."
+TMP_BUILD_DIR="$(/usr/bin/mktemp -d -t omanotes-build.XXXXXX)"
+TMP_MANIFEST=""
+cleanup() {
+    /usr/bin/rm -rf "${TMP_BUILD_DIR}"
+    if [[ -n "${TMP_MANIFEST}" && -f "${TMP_MANIFEST}" ]]; then
+        /usr/bin/rm -f "${TMP_MANIFEST}"
+    fi
+}
+trap cleanup EXIT
+
+"${CARGO_BIN}" build --release --locked --target-dir "${TMP_BUILD_DIR}"
+/usr/bin/install -m 755 "${TMP_BUILD_DIR}/release/omanotes-engine" "${DIR}/omanotes-engine"
+
+# Bind source tree identity and installed binary SHA-256
+SOURCE_HASH=""
+if [[ -d "${DIR}/src" && -f "${DIR}/Cargo.toml" && -f "${DIR}/Cargo.lock" ]]; then
+    SOURCE_HASH="$(/usr/bin/find "${DIR}/src" "${DIR}/Cargo.toml" "${DIR}/Cargo.lock" -type f 2>/dev/null | /usr/bin/sort | /usr/bin/xargs /usr/bin/sha256sum 2>/dev/null | /usr/bin/sha256sum | /usr/bin/awk '{print $1}')"
+fi
+
+if [[ -z "${SOURCE_HASH}" ]]; then
+    echo "Security Error: Unable to compute source identity" >&2
+    exit 1
+fi
+
+BIN_HASH="$(/usr/bin/sha256sum "${DIR}/omanotes-engine" 2>/dev/null | /usr/bin/awk '{print $1}')"
+if [[ -z "${BIN_HASH}" ]]; then
+    echo "Security Error: Unable to compute engine binary digest" >&2
+    exit 1
+fi
+
+echo "${SOURCE_HASH} ${BIN_HASH}" > "${DIR}/.engine-provenance"
+
 # Install user-facing binaries in ~/.local/bin
 /usr/bin/install -m 755 "${DIR}/omanotes-engine" "${HOME}/.local/bin/omanotes-engine"
 /usr/bin/install -m 755 "${DIR}/omanotes-engine" "${HOME}/.local/bin/omanotes"
 /usr/bin/install -m 755 "${DIR}/omanotes-dashboard" "${HOME}/.local/bin/omanotes-dashboard"
 /usr/bin/install -m 755 "${DIR}/omanotes-status" "${HOME}/.local/bin/omanotes-status"
 
-# Record install manifest with SHA-256 hashes to track exact files created by this installer
+# Record install manifest with properly escaped JSON and SHA-256 hashes
 TMP_MANIFEST="$(/usr/bin/mktemp -p "${STATE_DIR}" .tmp_manifest.XXXXXX)"
 chmod 600 "${TMP_MANIFEST}"
 
-{
-    echo "{"
-    echo "  \"installer\": \"ozdil.omanotes\","
-    echo "  \"installed_at\": \"$(date -u +"%Y-%m-%dT%H:%M:%SZ")\","
-    echo "  \"files\": {"
-    first=true
-    for bin_name in "${TARGET_BINARIES[@]}"; do
-        target_path="${HOME}/.local/bin/${bin_name}"
-        sha=$(/usr/bin/sha256sum "${target_path}" | /usr/bin/awk '{print $1}')
-        if [ "$first" = true ]; then
-            first=false
-        else
-            echo ","
-        fi
-        printf '    "%s": "%s"' "${target_path}" "${sha}"
-    done
-    echo ""
-    echo "  }"
-    echo "}"
-} > "${TMP_MANIFEST}"
+/usr/bin/python3 -c '
+import datetime, hashlib, json, os, sys
+out_path = sys.argv[1]
+bin_dir = sys.argv[2]
+names = sys.argv[3:]
+files = {}
+for name in names:
+    p = os.path.join(bin_dir, name)
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    files[p] = h.hexdigest()
+payload = {
+    "installer": "ozdil.omanotes",
+    "installed_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "files": files,
+}
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(payload, f, indent=2)
+    f.write("\n")
+' "${TMP_MANIFEST}" "${HOME}/.local/bin" "${TARGET_BINARIES[@]}"
 
 mv -f "${TMP_MANIFEST}" "${MANIFEST_FILE}"
+TMP_MANIFEST=""
 chmod 600 "${MANIFEST_FILE}"
 
 echo "omanotes-engine successfully compiled and recorded in install manifest."
@@ -187,4 +194,3 @@ if [[ -x /usr/bin/omarchy-restart-shell ]]; then
 fi
 
 echo "OmaNotes setup is complete and ready."
-
