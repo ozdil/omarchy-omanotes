@@ -18,6 +18,9 @@ class TestInstallerManifest(unittest.TestCase):
         self.test_dir = tempfile.TemporaryDirectory()
         self.home = self.test_dir.name
         self.env = os.environ.copy()
+        self.env.pop("LD_LIBRARY_PATH", None)
+        self.env.pop("LD_PRELOAD", None)
+        self.env.pop("XDG_STATE_HOME", None)
         self.env["HOME"] = self.home
         self.bin_dir = os.path.join(self.home, ".local/bin")
         self.state_dir = os.path.join(self.home, ".local/state/omarchy/omanotes")
