@@ -17,6 +17,7 @@ class TestInstallerManifest(unittest.TestCase):
     def setUp(self):
         self.test_dir = tempfile.TemporaryDirectory()
         self.home = self.test_dir.name
+        self.real_home = os.path.expanduser("~")
         self.env = os.environ.copy()
         self.env.pop("LD_LIBRARY_PATH", None)
         self.env.pop("LD_PRELOAD", None)
@@ -32,7 +33,11 @@ class TestInstallerManifest(unittest.TestCase):
         self.test_dir.cleanup()
 
     def _stage_cargo_wrapper_if_needed(self):
-        """Allow build.sh (which runs under env -i with temp HOME) to locate cargo on non-Arch hosts."""
+        """Allow build.sh (which runs under env -i with temp HOME) to locate cargo and rustup on non-Arch hosts."""
+        rustup_home = os.environ.get("RUSTUP_HOME") or os.path.join(self.real_home, ".rustup")
+        temp_rustup = os.path.join(self.home, ".rustup")
+        if os.path.isdir(rustup_home) and not os.path.exists(temp_rustup):
+            os.symlink(rustup_home, temp_rustup)
         if os.access("/usr/bin/cargo", os.X_OK):
             return
         real_cargo = shutil.which("cargo")
@@ -41,11 +46,10 @@ class TestInstallerManifest(unittest.TestCase):
         cargo_bin_dir = os.path.join(self.home, ".cargo", "bin")
         os.makedirs(cargo_bin_dir, exist_ok=True)
         wrapper = os.path.join(cargo_bin_dir, "cargo")
-        cargo_home = os.environ.get("CARGO_HOME", os.path.dirname(os.path.dirname(real_cargo)))
-        rustup_home = os.environ.get("RUSTUP_HOME", "")
+        cargo_home = os.environ.get("CARGO_HOME") or os.path.join(self.real_home, ".cargo")
         lines = ["#!/bin/sh"]
         lines.append(f'export CARGO_HOME="{cargo_home}"')
-        if rustup_home:
+        if os.path.isdir(rustup_home):
             lines.append(f'export RUSTUP_HOME="{rustup_home}"')
         lines.append(f'exec "{real_cargo}" "$@"')
         with open(wrapper, "w", encoding="utf-8") as f:
